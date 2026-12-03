@@ -30,6 +30,7 @@ pub struct Reply {
     pub headers: Vec<(&'static str, String)>,
     pub stall: bool,
     pub chunk: usize,
+    pub chunk_interval: Option<std::time::Duration>,
 }
 impl Reply {
     pub fn sse(events: &[Value]) -> Self {
@@ -40,6 +41,7 @@ impl Reply {
             headers: vec![("x-request-id", "req-fixture".into())],
             stall: false,
             chunk: 7,
+            chunk_interval: None,
         }
     }
     pub fn json(status: u16, value: Value) -> Self {
@@ -50,6 +52,7 @@ impl Reply {
             headers: vec![],
             stall: false,
             chunk: 4096,
+            chunk_interval: None,
         }
     }
 }
@@ -149,7 +152,10 @@ impl Server {
                     ended.notify_one();
                     continue;
                 }
-                for chunk in reply.body.chunks(reply.chunk) {
+                for (index, chunk) in reply.body.chunks(reply.chunk).enumerate() {
+                    if let Some(interval) = reply.chunk_interval.filter(|_| index > 0) {
+                        tokio::time::sleep(interval).await;
+                    }
                     if socket.write_all(chunk).await.is_err() {
                         break;
                     }

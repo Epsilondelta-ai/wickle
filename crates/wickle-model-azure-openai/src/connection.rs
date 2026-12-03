@@ -17,6 +17,8 @@ pub struct AzureOpenAiOptions {
     pub connect_timeout: Duration,
     /// Maximum duration of one HTTP request.
     pub request_timeout: Duration,
+    /// Maximum wait for the next HTTP read, including the first response bytes.
+    pub idle_timeout: Option<Duration>,
     /// Maximum raw response bytes.
     pub max_transport_bytes: usize,
     /// Maximum raw bytes per SSE event.
@@ -33,6 +35,7 @@ impl AzureOpenAiOptions {
             resource_id: None,
             connect_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(120),
+            idle_timeout: None,
             max_transport_bytes: 8 * 1024 * 1024,
             max_event_bytes: 1024 * 1024,
             max_protocol_events: 16_384,
@@ -75,6 +78,9 @@ impl AzureOpenAiConnection {
                 .any(|c| c.is_whitespace() || c.is_control() || "/?#%".contains(c))
             || options.connect_timeout.is_zero()
             || options.request_timeout.is_zero()
+            || options
+                .idle_timeout
+                .is_some_and(|timeout| timeout.is_zero())
             || options.max_transport_bytes == 0
             || options.max_event_bytes == 0
             || options.max_protocol_events == 0
@@ -91,11 +97,16 @@ impl AzureOpenAiConnection {
             validate_resource_id(resource_id)?;
             target.insert("resource_id".into(), json!(resource_id));
         }
-        let client = Client::builder()
+        let builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .connect_timeout(options.connect_timeout)
-            .timeout(options.request_timeout)
+            .timeout(options.request_timeout);
+        let builder = match options.idle_timeout {
+            Some(timeout) => builder.read_timeout(timeout),
+            None => builder,
+        };
+        let client = builder
             .build()
             .map_err(|_| error(ErrorCode::ComponentUnavailable, "client"))?;
         let base = origin

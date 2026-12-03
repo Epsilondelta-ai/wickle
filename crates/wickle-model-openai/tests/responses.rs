@@ -3,6 +3,7 @@
 mod support;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
+use std::time::Duration;
 use support::*;
 use wickle::*;
 use wickle_model_openai::*;
@@ -351,6 +352,76 @@ async fn cancellation_and_deadline_drop_an_unfinished_stream() {
             .unwrap();
         assert_eq!(server.requests.lock().unwrap().len(), 1);
     }
+}
+
+#[tokio::test]
+async fn read_timeout_resets_on_stream_activity_but_total_timeout_still_applies() {
+    let paced_reply = || {
+        let mut reply = Reply::sse(&events("model", "completed while streaming"));
+        reply.chunk = 48;
+        reply.chunk_interval = Some(Duration::from_millis(35));
+        reply
+    };
+    let server = Server::new(vec![paced_reply(), paced_reply()]).await;
+    let old_total = Duration::from_millis(200);
+    let idle = Duration::from_millis(300);
+    for total in [Duration::from_secs(3), old_total] {
+        let connection = OpenAiConnection::new(
+            scope(),
+            reference("account"),
+            "fixture-key-not-a-secret",
+            OpenAiOptions {
+                base_url: server.base.clone(),
+                request_timeout: total,
+                idle_timeout: Some(idle),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let model = OpenAiModel::new(connection.clone());
+        let request = request(&connection, "model");
+        let start = tokio::time::Instant::now();
+        let result =
+            collect_model_response(&request, model.generate(&request, &context(&request))).await;
+        if total == old_total {
+            assert_eq!(result.unwrap_err().kind, ModelFailureKind::Timeout);
+        } else {
+            assert_eq!(result.unwrap().text, "completed while streaming");
+            assert!(start.elapsed() > idle);
+        }
+    }
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn stalled_stream_is_classified_as_timeout_and_keeps_partial_text() {
+    let mut reply = Reply::sse(&events("model", "partial")[..3]);
+    reply.stall = true;
+    let server = Server::new(vec![reply]).await;
+    let connection = OpenAiConnection::new(
+        scope(),
+        reference("account"),
+        "fixture-key-not-a-secret",
+        OpenAiOptions {
+            base_url: server.base.clone(),
+            request_timeout: Duration::from_secs(3),
+            idle_timeout: Some(Duration::from_millis(150)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let model = OpenAiModel::new(connection.clone());
+    let request = request(&connection, "model");
+    let failure = tokio::time::timeout(
+        Duration::from_secs(2),
+        collect_model_response(&request, model.generate(&request, &context(&request))),
+    )
+    .await
+    .expect("idle timeout must fire before the total timeout")
+    .unwrap_err();
+    assert_eq!(failure.kind, ModelFailureKind::Timeout);
+    assert_eq!(failure.partial_text(), "partial");
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

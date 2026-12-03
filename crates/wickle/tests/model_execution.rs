@@ -305,11 +305,14 @@ impl Fixture {
 
 #[tokio::test]
 async fn each_retry_has_its_own_saved_attempt_and_rechecks_policy() {
+    for kind in [ModelFailureKind::RateLimited, ModelFailureKind::Timeout] {
+        assert_retry_has_its_own_saved_attempt_and_rechecks_policy(kind).await;
+    }
+}
+
+async fn assert_retry_has_its_own_saved_attempt_and_rechecks_policy(kind: ModelFailureKind) {
     let fixture = Fixture::new(3, 1).await;
-    let model = fixture.model(
-        "first",
-        vec![Reply::Fail(ModelFailureKind::RateLimited), Reply::Complete],
-    );
+    let model = fixture.model("first", vec![Reply::Fail(kind), Reply::Complete]);
     let exchange = fixture.exchange(model.clone(), 2);
     let mut original = request("first");
     original.options = JsonObject::from([("reasoning_effort".into(), json!("high"))]);
@@ -328,9 +331,7 @@ async fn each_retry_has_its_own_saved_attempt_and_rechecks_policy() {
     assert_eq!(saved.model_ledger.len(), 2);
     assert_eq!(
         saved.model_ledger[0].state,
-        ModelAttemptState::Failed {
-            kind: ModelFailureKind::RateLimited
-        }
+        ModelAttemptState::Failed { kind }
     );
     assert_eq!(saved.model_ledger[1].state, ModelAttemptState::Completed {});
     assert_eq!(saved.model_ledger[1].reported_model_id, None);
