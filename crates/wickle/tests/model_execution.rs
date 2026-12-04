@@ -374,6 +374,48 @@ async fn assert_retry_has_its_own_saved_attempt_and_rechecks_policy(kind: ModelF
 }
 
 #[tokio::test]
+async fn failure_filtered_retries_use_the_existing_recovery_budget() {
+    for kind in [
+        ModelFailureKind::Timeout,
+        ModelFailureKind::RateLimited,
+        ModelFailureKind::Transport,
+        ModelFailureKind::Protocol,
+    ] {
+        let fixture = Fixture::new(8, 1).await;
+        let model = fixture.model("first", vec![Reply::Fail(kind), Reply::Fail(kind)]);
+        let exchange = fixture.exchange(model.clone(), 0).with_retry_policy_for(
+            ModelFailureKind::Timeout,
+            ModelRetryPolicy {
+                max_retries: 8,
+                backoff_ms: 0,
+            },
+        );
+        let outcome = exchange
+            .generate(&request("first"), &fixture.context, &fixture.budget)
+            .await;
+        let saved = fixture.saved().await;
+        let observed = model.observed.lock().unwrap();
+        if kind == ModelFailureKind::Timeout {
+            let error = outcome.unwrap_err();
+            assert_eq!(error.code, ErrorCode::BudgetExceeded);
+            assert_eq!(error.path, "budget.recovery_attempts");
+            assert_eq!(saved.usage.recovery_attempts, 1);
+            assert_eq!(observed.len(), 2);
+            assert_ne!(observed[0].1, observed[1].1);
+        } else {
+            let Guarded::Completed(ModelExchangeOutcome::Failed { failure }) = outcome.unwrap()
+            else {
+                panic!("expected classified provider failure")
+            };
+            assert_eq!(failure.kind, kind);
+            assert_eq!(saved.usage.recovery_attempts, 0);
+            assert_eq!(observed.len(), 1);
+        }
+        assert_eq!(saved.usage.model_calls, observed.len() as u64);
+    }
+}
+
+#[tokio::test]
 async fn exhausted_recovery_and_model_budgets_each_stop_new_requests() {
     for (models, recovery) in [(8, 1), (1, 1)] {
         let fixture = Fixture::new(models, recovery).await;

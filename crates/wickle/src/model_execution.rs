@@ -62,6 +62,7 @@ pub struct ModelExchange {
     models: Models,
     policy: Arc<PolicyGate>,
     retry: ModelRetryPolicy,
+    retry_kind: Option<ModelFailureKind>,
     inspector: Option<(Arc<dyn crate::ModelRouteInspector>, std::time::Duration)>,
 }
 
@@ -77,6 +78,7 @@ impl ModelExchange {
             models: Models::Single(model),
             policy,
             retry: ModelRetryPolicy::default(),
+            retry_kind: None,
             inspector: None,
         }
     }
@@ -90,6 +92,7 @@ impl ModelExchange {
             models: Models::Dispatcher(dispatcher),
             policy,
             retry: ModelRetryPolicy::default(),
+            retry_kind: None,
             inspector: None,
         }
     }
@@ -113,6 +116,19 @@ impl ModelExchange {
     /// Configure finite same-route recovery. Run model/recovery limits still apply.
     pub fn with_retry_policy(mut self, retry: ModelRetryPolicy) -> Self {
         self.retry = retry;
+        self.retry_kind = None;
+        self
+    }
+
+    /// Restrict same-route retries to one recoverable failure classification.
+    /// Run model and recovery limits still apply.
+    pub fn with_retry_policy_for(
+        mut self,
+        kind: ModelFailureKind,
+        retry: ModelRetryPolicy,
+    ) -> Self {
+        self.retry = retry;
+        self.retry_kind = Some(kind);
         self
     }
 
@@ -296,7 +312,10 @@ impl ModelExchange {
                     }));
                 }
                 Err(failure) => {
-                    if retry_number == self.retry.max_retries || !recoverable(failure.kind) {
+                    if retry_number == self.retry.max_retries
+                        || !recoverable(failure.kind)
+                        || self.retry_kind.is_some_and(|kind| kind != failure.kind)
+                    {
                         return Ok(Guarded::Completed(ModelExchangeOutcome::Failed { failure }));
                     }
                     budget.reserve(ReservationKind::Recovery {}).await?;
