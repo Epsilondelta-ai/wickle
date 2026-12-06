@@ -16,7 +16,6 @@ pub struct Decoder<'a> {
     request: &'a ModelRequest,
     /// Provider-reported metadata, with an optional transport request identifier.
     pub metadata: ModelResponseMetadata,
-    pub(crate) thinking_prefix: Option<JsonDigest>,
     message_id: Option<String>,
     blocks: Vec<Block>,
     stop: Option<String>,
@@ -34,7 +33,6 @@ impl<'a> Decoder<'a> {
                 provider_request_id: request_id,
                 ..Default::default()
             },
-            thinking_prefix: None,
             message_id: None,
             blocks: vec![],
             stop: None,
@@ -268,9 +266,21 @@ impl<'a> Decoder<'a> {
                             } else {
                                 json!({"kind":codec::INVALID_REPLAY_KIND,"blocks":blocks,"invalid_arguments":invalid_arguments})
                             };
-                            if let Some(prefix) = &self.thinking_prefix
+                            if codec::binds_thinking(self.request)
                                 && blocks.iter().any(codec::is_thinking)
                             {
+                                let wire = codec::encode_request(self.request)?;
+                                let items = |key: &str| {
+                                    wire.get(key)
+                                        .and_then(Value::as_array)
+                                        .map(Vec::as_slice)
+                                        .unwrap_or_default()
+                                };
+                                let prefix = codec::prefix_digest(
+                                    items("system"),
+                                    items("tools"),
+                                    items("messages"),
+                                );
                                 data["kind"] = json!(codec::BOUND_REPLAY_KIND);
                                 data["prefix_digest"] = json!(prefix);
                             }

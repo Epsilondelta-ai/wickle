@@ -876,6 +876,19 @@ async fn opus_parallel_tools_continue_after_the_projected_prefix_changes() {
         .await
         .unwrap();
     assert_eq!(first.tool_calls.len(), 2);
+    let mut decoder = protocol::MessagesDecoder::new(&request, None);
+    for frame in &data {
+        decoder
+            .event(wickle_model_responses::SseEvent {
+                name: None,
+                data: frame.to_string(),
+            })
+            .unwrap();
+    }
+    let ModelEvent::ResponseCompleted { continuation, .. } = decoder.finish().unwrap() else {
+        panic!("expected a completed tool-use response");
+    };
+    assert_eq!(continuation, first.continuation);
     let mut content: Vec<_> = first
         .tool_calls
         .iter()
@@ -886,7 +899,7 @@ async fn opus_parallel_tools_continue_after_the_projected_prefix_changes() {
         })
         .collect();
     content.push(ModelContent::Opaque {
-        continuation: first.continuation[0].clone(),
+        continuation: continuation[0].clone(),
     });
     request.messages.push(ModelMessage {
         role: ModelRole::Assistant,
