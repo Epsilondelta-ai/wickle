@@ -261,11 +261,29 @@ impl<'a> Decoder<'a> {
                         let blocks: Vec<_> = self.blocks.iter().map(|b| b.value.clone()).collect();
                         codec::inspect_blocks(&blocks)?;
                         if !blocks.is_empty() {
-                            let data = if invalid_arguments.is_empty() {
+                            let mut data = if invalid_arguments.is_empty() {
                                 json!({"kind":codec::REPLAY_KIND,"blocks":blocks})
                             } else {
                                 json!({"kind":codec::INVALID_REPLAY_KIND,"blocks":blocks,"invalid_arguments":invalid_arguments})
                             };
+                            if codec::binds_thinking(self.request)
+                                && blocks.iter().any(codec::is_thinking)
+                            {
+                                let wire = codec::encode_request(self.request)?;
+                                let items = |key: &str| {
+                                    wire.get(key)
+                                        .and_then(Value::as_array)
+                                        .map(Vec::as_slice)
+                                        .unwrap_or_default()
+                                };
+                                let prefix = codec::prefix_digest(
+                                    items("system"),
+                                    items("tools"),
+                                    items("messages"),
+                                );
+                                data["kind"] = json!(codec::BOUND_REPLAY_KIND);
+                                data["prefix_digest"] = json!(prefix);
+                            }
                             self.charge(serde_json::to_vec(&data).map_err(|_| invalid())?.len())?;
                             continuation.push(OpaqueContinuation::new(&self.request.route, data));
                         }

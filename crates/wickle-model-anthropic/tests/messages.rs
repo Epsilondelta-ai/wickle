@@ -850,3 +850,114 @@ async fn mixed_valid_and_invalid_calls_keep_each_result_and_error_marker_with_it
         json!({"answer":42})
     );
 }
+
+#[tokio::test]
+async fn opus_parallel_tools_continue_after_the_projected_prefix_changes() {
+    let mut data = tool_events();
+    data[0]["message"]["model"] = json!("claude-opus-5-5");
+    let second_call = [
+        json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_2","name":"lookup","input":{}}}),
+        json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"beta\"}"}}),
+        json!({"type":"content_block_stop","index":2}),
+    ];
+    let stop = data.len() - 2;
+    data.splice(stop..stop, second_call);
+    let server = Server::new(vec![
+        Reply::sse(&data),
+        Reply::sse(&events("claude-opus-5-5", "5")),
+        Reply::sse(&events("claude-opus-5-5", "5")),
+    ])
+    .await;
+    let connection = connection(&server);
+    let model = AnthropicModel::new(connection.clone());
+    let mut request = request(&connection, "claude-opus-5-5");
+    tool(&mut request);
+    let first = collect_model_response(&request, model.generate(&request, &context(&request)))
+        .await
+        .unwrap();
+    assert_eq!(first.tool_calls.len(), 2);
+    let mut decoder = protocol::MessagesDecoder::new(&request, None);
+    for frame in &data {
+        decoder
+            .event(wickle_model_responses::SseEvent {
+                name: None,
+                data: frame.to_string(),
+            })
+            .unwrap();
+    }
+    let ModelEvent::ResponseCompleted { continuation, .. } = decoder.finish().unwrap() else {
+        panic!("expected a completed tool-use response");
+    };
+    assert_eq!(continuation, first.continuation);
+    let mut content: Vec<_> = first
+        .tool_calls
+        .iter()
+        .map(|call| ModelContent::ToolCall {
+            provider_call_id: call.provider_call_id.clone(),
+            name: call.name.clone(),
+            arguments: call.model_inputs.clone(),
+        })
+        .collect();
+    content.push(ModelContent::Opaque {
+        continuation: continuation[0].clone(),
+    });
+    request.messages.push(ModelMessage {
+        role: ModelRole::Assistant,
+        content,
+    });
+    for (call, result) in first.tool_calls.iter().zip([2, 3]) {
+        request.messages.push(ModelMessage {
+            role: ModelRole::Tool,
+            content: vec![ModelContent::ToolResult {
+                provider_call_id: call.provider_call_id.clone(),
+                content: json!({"result": result}),
+            }],
+        });
+    }
+    let mut updated = request.clone();
+    updated.messages[0].content.insert(
+        0,
+        ModelContent::Json {
+            value: json!({"content": "new skill context"}),
+        },
+    );
+    for (request, id_str) in [(&mut request, "same-prefix"), (&mut updated, "new-prefix")] {
+        request.request_id = id(id_str);
+        let result =
+            collect_model_response(&*request, model.generate(&*request, &context(request)))
+                .await
+                .unwrap();
+        assert_eq!(result.text, "5");
+    }
+    let calls = server.requests.lock().unwrap();
+    let unchanged = &calls[1].body["messages"];
+    let changed = &calls[2].body["messages"];
+    assert_eq!(unchanged[1]["content"][0]["signature"], "signature-fixture");
+    assert_eq!(
+        changed[1]["content"].as_array().unwrap(),
+        &unchanged[1]["content"].as_array().unwrap()[1..]
+    );
+    assert!(
+        changed[0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("new skill context")
+    );
+    assert_eq!(
+        changed[2]["content"],
+        json!([
+            {"type":"tool_result","tool_use_id":"toolu_1","content":"{\"result\":2}"},
+            {"type":"tool_result","tool_use_id":"toolu_2","content":"{\"result\":3}"}
+        ])
+    );
+
+    let mut old = first.continuation[0].data().clone();
+    old["kind"] = json!("wickle.anthropic.messages.v1");
+    old.as_object_mut().unwrap().remove("prefix_digest");
+    request.messages[1].content[2] = ModelContent::Opaque {
+        continuation: OpaqueContinuation::new(&request.route, old),
+    };
+    let legacy = protocol::encode_request(&request).unwrap();
+    assert_eq!(legacy["messages"][1]["content"], changed[1]["content"]);
+    assert_eq!(legacy["messages"][2]["content"], changed[2]["content"]);
+}

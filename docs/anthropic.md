@@ -76,11 +76,16 @@ or precision-losing numbers reaches the bounded core repair loop without executi
 Both accumulated deltas and populated initial inputs retain their raw argument
 text. The surrounding SSE envelope still undergoes strict validation.
 
-Normal stored continuations keep their existing format. Invalid arguments use a
+For Claude Opus 5.5, the adapter binds signed thinking to a digest of the system
+blocks, tools, and messages it sent. A changed projection can invalidate that
+signature. The adapter omits thinking without a matching prefix and keeps the
+visible response, tool calls, and results. See [Anthropic prefix checks](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks).
+
+Continuations without prefix binding keep their existing format. Invalid arguments use a
 versioned protected replay record that checks call identity and empty normalized
 placeholders before encoding an `INVALID_JSON` wrapper. The matching `tool_result`
 sets `is_error: true` and includes the original argument text with the core feedback.
-Thinking signatures and unrelated valid calls are preserved. This supports invalid
+Unrelated valid calls are preserved. This supports invalid
 input recovery without enabling eager streaming or running invalid Tool handlers.
 [Invalid Tool input handling](https://platform.claude.com/docs/en/agents-and-tools/tool-use/fine-grained-tool-streaming#handling-invalid-json-in-tool-responses).
 

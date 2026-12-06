@@ -4,9 +4,26 @@ use wickle::*;
 
 pub(crate) const INVALID_REPLAY_KIND: &str = "wickle.anthropic.messages.v2";
 pub(crate) const REPLAY_KIND: &str = "wickle.anthropic.messages.v1";
+pub(crate) const BOUND_REPLAY_KIND: &str = "wickle.anthropic.messages.v3";
 pub(crate) fn invalid() -> ContractError {
     error(ErrorCode::InvalidContract, "content")
 }
+
+pub(crate) fn binds_thinking(request: &ModelRequest) -> bool {
+    request.route.model_id.as_str() == "claude-opus-5-5"
+}
+
+pub(crate) fn prefix_digest(system: &[Value], tools: &[Value], messages: &[Value]) -> JsonDigest {
+    canonical_digest(&json!([system, tools, messages]))
+}
+
+pub(crate) fn is_thinking(block: &Value) -> bool {
+    matches!(
+        block["type"].as_str(),
+        Some("thinking" | "redacted_thinking")
+    )
+}
+
 /// Encode the Messages wire contract while preserving route-bound content.
 pub fn encode_request(request: &ModelRequest) -> Result<Value, ContractError> {
     request.validate()?;
@@ -21,6 +38,11 @@ pub fn encode_request(request: &ModelRequest) -> Result<Value, ContractError> {
     let mut messages: Vec<Value> = vec![];
     let mut system = vec![];
     let mut invalid_tools = std::collections::BTreeMap::<String, String>::new();
+    let tools: Vec<_> = request
+        .tools
+        .iter()
+        .map(|tool| json!({"name":tool.name,"description":tool.description,"input_schema":tool.model_input_schema}))
+        .collect();
     for message in &request.messages {
         let opaque: Vec<_> = message
             .content
@@ -57,17 +79,32 @@ pub fn encode_request(request: &ModelRequest) -> Result<Value, ContractError> {
                 return Err(invalid());
             }
             let data = opaque[0].data();
-            let invalid_arguments = match data.get("kind").and_then(Value::as_str) {
-                Some(REPLAY_KIND) if data.as_object().is_some_and(|o| o.len() == 2) => None,
-                Some(INVALID_REPLAY_KIND) if data.as_object().is_some_and(|o| o.len() == 3) => {
-                    Some(
-                        data.get("invalid_arguments")
-                            .and_then(Value::as_object)
-                            .filter(|map| !map.is_empty())
-                            .ok_or_else(invalid)?,
+            let object = data.as_object().ok_or_else(invalid)?;
+            let (has_invalid_arguments, prefix) = match data.get("kind").and_then(Value::as_str) {
+                Some(REPLAY_KIND) if object.len() == 2 => (false, None),
+                Some(INVALID_REPLAY_KIND) if object.len() == 3 => (true, None),
+                Some(BOUND_REPLAY_KIND)
+                    if object.len()
+                        == 3 + usize::from(object.contains_key("invalid_arguments")) =>
+                {
+                    (
+                        object.contains_key("invalid_arguments"),
+                        Some(JsonDigest::try_from(
+                            nonempty(data, "prefix_digest")?.to_owned(),
+                        )?),
                     )
                 }
                 _ => return Err(error(ErrorCode::ModelContextIncompatible, "replay")),
+            };
+            let invalid_arguments = if has_invalid_arguments {
+                Some(
+                    data.get("invalid_arguments")
+                        .and_then(Value::as_object)
+                        .filter(|map| !map.is_empty())
+                        .ok_or_else(invalid)?,
+                )
+            } else {
+                None
             };
             let blocks = data
                 .get("blocks")
@@ -146,6 +183,21 @@ pub fn encode_request(request: &ModelRequest) -> Result<Value, ContractError> {
                 }
             }
             let mut replay = blocks.clone();
+            if binds_thinking(request)
+                && replay.iter().any(is_thinking)
+                && (invalid_arguments.is_some()
+                    || messages
+                        .last()
+                        .is_some_and(|last| last["role"] == "assistant")
+                    || prefix.as_ref() != Some(&prefix_digest(&system, &tools, &messages)))
+            {
+                // Claude binds signed thinking to the wire prefix, which a new context
+                // projection can change. Keep the visible response and tool calls.
+                replay.retain(|block| !is_thinking(block));
+                if replay.is_empty() {
+                    continue;
+                }
+            }
             for block in &mut replay {
                 if block["type"] == "tool_use" {
                     if let Some(raw) = invalid_arguments.and_then(|map| {
@@ -199,8 +251,8 @@ pub fn encode_request(request: &ModelRequest) -> Result<Value, ContractError> {
     if !system.is_empty() {
         value["system"] = json!(system);
     }
-    if !request.tools.is_empty() {
-        value["tools"]=json!(request.tools.iter().map(|tool|json!({"name":tool.name,"description":tool.description,"input_schema":tool.model_input_schema})).collect::<Vec<_>>());
+    if !tools.is_empty() {
+        value["tools"] = Value::Array(tools);
     }
     let mut output = serde_json::Map::new();
     if let Some(effort) = request.options.get("effort") {
