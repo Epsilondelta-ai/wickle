@@ -1,5 +1,5 @@
 use crate::{AnthropicConnection, error};
-use crate::{codec::encode_request, response::Decoder as ResponsesDecoder};
+use crate::{codec, response::Decoder as ResponsesDecoder};
 use futures_util::stream;
 use reqwest::Response;
 use serde_json::Value;
@@ -125,7 +125,23 @@ impl State<'_> {
             return Err(error(ErrorCode::RequestConflict, "attempt"));
         }
         self.request.validate()?;
-        let value = encode_request(self.request)?;
+        let value = codec::encode_request(self.request)?;
+        if codec::binds_thinking(self.request) {
+            self.decoder.thinking_prefix = Some(codec::prefix_digest(
+                value["system"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+                value["tools"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+                value["messages"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+            ));
+        }
         let body =
             serde_json::to_vec(&value).map_err(|_| error(ErrorCode::InvalidJson, "request"))?;
         if body.len() > self.request.limits.max_input_bytes {

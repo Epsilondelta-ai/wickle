@@ -16,6 +16,7 @@ pub struct Decoder<'a> {
     request: &'a ModelRequest,
     /// Provider-reported metadata, with an optional transport request identifier.
     pub metadata: ModelResponseMetadata,
+    pub(crate) thinking_prefix: Option<JsonDigest>,
     message_id: Option<String>,
     blocks: Vec<Block>,
     stop: Option<String>,
@@ -33,6 +34,7 @@ impl<'a> Decoder<'a> {
                 provider_request_id: request_id,
                 ..Default::default()
             },
+            thinking_prefix: None,
             message_id: None,
             blocks: vec![],
             stop: None,
@@ -261,11 +263,17 @@ impl<'a> Decoder<'a> {
                         let blocks: Vec<_> = self.blocks.iter().map(|b| b.value.clone()).collect();
                         codec::inspect_blocks(&blocks)?;
                         if !blocks.is_empty() {
-                            let data = if invalid_arguments.is_empty() {
+                            let mut data = if invalid_arguments.is_empty() {
                                 json!({"kind":codec::REPLAY_KIND,"blocks":blocks})
                             } else {
                                 json!({"kind":codec::INVALID_REPLAY_KIND,"blocks":blocks,"invalid_arguments":invalid_arguments})
                             };
+                            if let Some(prefix) = &self.thinking_prefix
+                                && blocks.iter().any(codec::is_thinking)
+                            {
+                                data["kind"] = json!(codec::BOUND_REPLAY_KIND);
+                                data["prefix_digest"] = json!(prefix);
+                            }
                             self.charge(serde_json::to_vec(&data).map_err(|_| invalid())?.len())?;
                             continuation.push(OpaqueContinuation::new(&self.request.route, data));
                         }
