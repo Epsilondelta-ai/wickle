@@ -79,7 +79,7 @@ async fn checkpoint_preserves_request_identity_private_records_and_lease_generat
     let record = ProtectedRecord::new(
         id("orphan-private-record"),
         7,
-        json!({"secret":"protected checkpoint value"}),
+        json!({"z": [1.0, -0.0, {"β": true, "a": null}], "secret":"protected checkpoint value"}),
     );
     let record_ref = record.reference().clone();
     let mut change = prepared(&snapshot, lease.clone(), 101);
@@ -92,6 +92,16 @@ async fn checkpoint_preserves_request_identity_private_records_and_lease_generat
         canonical_digest(&serde_json::from_str(&encoded).unwrap()),
         checkpoint.digest()
     );
+    let (index, records) = checkpoint.clone().split_records().unwrap();
+    assert_eq!(
+        canonical_digest_json(index.as_json()).unwrap(),
+        *index.digest()
+    );
+    assert_eq!(index.complete_digest(), &checkpoint.digest());
+    let index =
+        CheckpointRecordIndex::from_json(index.as_json(), &scope(), index.digest()).unwrap();
+    let rejoined = index.restore(records).unwrap();
+    assert_eq!(serde_json::to_string(&rejoined).unwrap(), encoded);
     assert!(!format!("{checkpoint:?}").contains("protected checkpoint value"));
     assert!(!format!("{checkpoint:?}").contains("private user input"));
     let decoded =
@@ -104,7 +114,7 @@ async fn checkpoint_preserves_request_identity_private_records_and_lease_generat
             .await
             .unwrap()
             .value(),
-        &json!({"secret":"protected checkpoint value"})
+        &json!({"z": [1.0, -0.0, {"β": true, "a": null}], "secret":"protected checkpoint value"})
     );
     assert!(!restored.admit(&scope(), request).await.unwrap().created);
     assert_eq!(
