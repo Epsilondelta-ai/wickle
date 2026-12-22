@@ -1,8 +1,13 @@
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    io::{self, Write},
+};
 
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, MapAccess, SeqAccess, Visitor},
+    ser::{SerializeMap, SerializeSeq},
 };
 use serde_json::{Map, Number, Value};
 use sha2::{Digest as _, Sha256};
@@ -159,30 +164,64 @@ impl<'de> Deserialize<'de> for StrictJson {
 /// `1.0`, and `0` and `-0.0`, remain distinct. Use [`canonical_digest_json`] when
 /// reading text so duplicate keys and nonfinite numbers are rejected first.
 pub fn canonical_digest(value: &Value) -> JsonDigest {
-    let bytes = canonical_json_bytes(value);
-    let hex: String = Sha256::digest(bytes)
+    digest_canonical(&CanonicalValue(value))
+}
+
+struct DigestWriter(Sha256);
+
+impl Write for DigestWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn digest_canonical(value: &impl Serialize) -> JsonDigest {
+    let mut writer = io::BufWriter::new(DigestWriter(Sha256::new()));
+    serde_json::to_writer(&mut writer, value).expect("canonical JSON is serializable");
+    writer.flush().expect("hashing has no I/O errors");
+    let hex: String = writer
+        .get_ref()
+        .0
+        .clone()
+        .finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
     JsonDigest(format!("sorted-json-v1:sha256:{hex}"))
 }
 
-pub(crate) fn canonical_json_bytes(value: &Value) -> Vec<u8> {
-    fn ordered(value: &Value) -> Value {
-        match value {
+pub(crate) struct CanonicalValue<'a>(pub(crate) &'a Value);
+
+impl Serialize for CanonicalValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
             Value::Object(map) => {
                 let keys: BTreeMap<_, _> = map.iter().collect();
-                Value::Object(
-                    keys.into_iter()
-                        .map(|(k, v)| (k.clone(), ordered(v)))
-                        .collect(),
-                )
+                let mut output = serializer.serialize_map(Some(keys.len()))?;
+                for (key, value) in keys {
+                    output.serialize_entry(key, &CanonicalValue(value))?;
+                }
+                output.end()
             }
-            Value::Array(values) => Value::Array(values.iter().map(ordered).collect()),
-            other => other.clone(),
+            Value::Array(values) => {
+                let mut output = serializer.serialize_seq(Some(values.len()))?;
+                for value in values {
+                    output.serialize_element(&CanonicalValue(value))?;
+                }
+                output.end()
+            }
+            scalar => scalar.serialize(serializer),
         }
     }
-    serde_json::to_vec(&ordered(value)).expect("JSON values serialize into a byte vector")
+}
+
+pub(crate) fn canonical_json_bytes(value: &Value) -> Vec<u8> {
+    serde_json::to_vec(&CanonicalValue(value)).expect("JSON values serialize into a byte vector")
 }
 
 /// Parse strict JSON and compute its versioned digest.

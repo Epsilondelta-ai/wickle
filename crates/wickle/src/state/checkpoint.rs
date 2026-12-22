@@ -1,6 +1,12 @@
 use super::*;
-use crate::{JsonDigest, RunOutcome, RunRequest, serialization::data_digest};
-use serde::{Deserialize, Serialize, Serializer};
+use crate::{
+    JsonDigest, RunOutcome, RunRequest,
+    serialization::{CanonicalValue, digest_canonical},
+};
+use serde::{
+    Deserialize, Serialize, Serializer,
+    ser::{SerializeMap, SerializeSeq},
+};
 
 /// Version of the protected, scope-local memory-store checkpoint format.
 pub const STATE_STORE_CHECKPOINT_VERSION: &str = "wickle.state-store.v2";
@@ -57,8 +63,8 @@ struct RecordView<'a> {
     value: &'a Value,
 }
 
-impl Serialize for StateStoreCheckpoint {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl StateStoreCheckpoint {
+    fn view(&self, include_records: bool) -> CheckpointView<'_> {
         CheckpointView {
             schema_version: if self.state.executions.is_empty() {
                 LEGACY_CHECKPOINT_VERSION
@@ -96,6 +102,7 @@ impl Serialize for StateStoreCheckpoint {
                 .state
                 .records
                 .values()
+                .filter(|_| include_records)
                 .map(|record| RecordView {
                     reference: record.reference(),
                     value: record.value(),
@@ -103,7 +110,56 @@ impl Serialize for StateStoreCheckpoint {
                 .collect(),
             hook_observations: self.state.hook_observations.values().flatten().collect(),
         }
-        .serialize(serializer)
+    }
+}
+
+impl Serialize for StateStoreCheckpoint {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.view(true).serialize(serializer)
+    }
+}
+
+struct CanonicalCheckpoint<'a>(&'a StateStoreCheckpoint);
+
+impl Serialize for CanonicalCheckpoint<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let serde_json::Value::Object(metadata) =
+            serde_json::to_value(self.0.view(false)).map_err(serde::ser::Error::custom)?
+        else {
+            return Err(serde::ser::Error::custom("expected checkpoint fields"));
+        };
+        let mut output = serializer.serialize_map(Some(metadata.len()))?;
+        for (key, value) in metadata.iter().collect::<BTreeMap<_, _>>() {
+            if key == "records" {
+                output.serialize_entry(key, &CanonicalRecords(&self.0.state.records))?;
+            } else {
+                output.serialize_entry(key, &CanonicalValue(value))?;
+            }
+        }
+        output.end()
+    }
+}
+
+struct CanonicalRecords<'a>(&'a BTreeMap<RecordKey, ProtectedRecord>);
+
+impl Serialize for CanonicalRecords<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct CanonicalRecord<'a> {
+            reference: CanonicalValue<'a>,
+            value: CanonicalValue<'a>,
+        }
+
+        let mut records = serializer.serialize_seq(Some(self.0.len()))?;
+        for record in self.0.values() {
+            let reference =
+                serde_json::to_value(record.reference()).map_err(serde::ser::Error::custom)?;
+            records.serialize_element(&CanonicalRecord {
+                reference: CanonicalValue(&reference),
+                value: CanonicalValue(record.value()),
+            })?;
+        }
+        records.end()
     }
 }
 
@@ -213,6 +269,15 @@ impl CheckpointRecordIndex {
         if canonical_digest(&value) != *digest {
             return Err(invalid("record_index.digest"));
         }
+        Self::from_verified_value(input.to_owned(), scope, digest.clone(), value)
+    }
+
+    fn from_verified_value(
+        json: String,
+        scope: &Scope,
+        digest: JsonDigest,
+        value: Value,
+    ) -> Result<Self, ContractError> {
         let data: RecordIndexData =
             serde_json::from_value(value).map_err(|_| invalid("record_index"))?;
         if data.schema_version != RECORD_INDEX_VERSION {
@@ -232,11 +297,7 @@ impl CheckpointRecordIndex {
         {
             return Err(invalid("record_index.records"));
         }
-        Ok(Self {
-            json: input.to_owned(),
-            digest: digest.clone(),
-            data,
-        })
+        Ok(Self { json, digest, data })
     }
 
     /// Restore the exact full graph from the complete immutable record set.
@@ -266,7 +327,7 @@ impl CheckpointRecordIndex {
             }
             self.data.checkpoint.records.push(RecordData {
                 reference: record.reference,
-                value: record.value,
+                value: Arc::unwrap_or_clone(record.value),
             });
         }
         let checkpoint = restore_graph(self.data.checkpoint)?;
@@ -329,8 +390,9 @@ impl StateStoreCheckpoint {
             complete_digest: &complete_digest,
         })
         .map_err(|_| invalid("record_index.serialization"))?;
-        let digest = canonical_digest(&crate::parse_json(&json)?);
-        let index = CheckpointRecordIndex::from_json(&json, &self.scope, &digest)?;
+        let value = crate::parse_json(&json)?;
+        let digest = canonical_digest(&value);
+        let index = CheckpointRecordIndex::from_verified_value(json, &self.scope, digest, value)?;
         Ok((index, records))
     }
 
@@ -340,7 +402,7 @@ impl StateStoreCheckpoint {
     }
     /// Canonical identity of the serialized scope graph, excluding derived indexes.
     pub fn digest(&self) -> JsonDigest {
-        data_digest(self)
+        digest_canonical(&CanonicalCheckpoint(self))
     }
     /// Parse a known version and validate scope, trusted digest, current state,
     /// historical typed records and derived indexes. Collection order is the stable
@@ -422,7 +484,7 @@ fn restore_graph(data: CheckpointData) -> Result<StateStoreCheckpoint, ContractE
                 key,
                 ProtectedRecord {
                     reference: record.reference,
-                    value: record.value,
+                    value: Arc::new(record.value),
                 },
             )
             .is_some()

@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     num::NonZeroU64,
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use serde::de::DeserializeOwned;
@@ -50,7 +50,7 @@ pub struct StateStoreCapabilities {
 #[derive(Clone, PartialEq)]
 pub struct ProtectedRecord {
     reference: RecordRef,
-    value: Value,
+    value: Arc<Value>,
 }
 
 impl ProtectedRecord {
@@ -62,7 +62,7 @@ impl ProtectedRecord {
                 revision,
                 digest: canonical_digest(&value),
             },
-            value,
+            value: Arc::new(value),
         }
     }
 
@@ -888,7 +888,7 @@ fn record_value<'a>(
     if &record.reference != reference {
         return Err(error(ErrorCode::RecordConflict, "record.reference"));
     }
-    Ok(&record.value)
+    Ok(record.value())
 }
 
 fn validate_snapshot_refs(
@@ -957,7 +957,7 @@ fn validate_snapshot_refs(
             let value = additions
                 .get(&key)
                 .map(ProtectedRecord::value)
-                .or_else(|| state.records.get(&key).map(|record| &record.value))
+                .or_else(|| state.records.get(&key).map(ProtectedRecord::value))
                 .ok_or_else(|| error(ErrorCode::InvalidSnapshot, "routing.step_input"))?;
             let step: SavedStep = serde_json::from_value(value.clone())
                 .map_err(|_| error(ErrorCode::InvalidSnapshot, "routing.step_input"))?;
