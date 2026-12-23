@@ -656,6 +656,23 @@ async fn checkpoint_delta_upgrades_a_legacy_base_and_preserves_its_finished_run(
     let previous =
         StateStoreCheckpoint::from_json(&legacy.to_string(), &owner, &canonical_digest(&legacy))
             .unwrap();
+    let (legacy_index, legacy_records) = previous.clone().split_records().unwrap();
+    let (no_change, _) = previous.delta_since(&previous).unwrap();
+    let mut malformed: Value = serde_json::from_str(no_change.as_json()).unwrap();
+    malformed["legacy_runs"] = json!(["nonexistent"]);
+    let wrong_legacy = CheckpointDelta::from_json(
+        &malformed.to_string(),
+        &owner,
+        &canonical_digest(&malformed),
+    )
+    .unwrap();
+    assert_eq!(
+        legacy_index
+            .restore_with_deltas(legacy_records, vec![wrong_legacy])
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSnapshot,
+    );
     let store = MemoryStateStore::from_checkpoint(previous.clone());
     let mut input = admission("new", "new-request", "session", "continue", "1").await;
     input.messages[0].sequence = 2.try_into().unwrap();
@@ -742,5 +759,58 @@ async fn checkpoint_delta_creation_cost_at_different_record_counts() {
     assert!(
         timings[1] <= 2 * timings[0],
         "delta creation took {timings:?} ns"
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_delta_rejects_a_noncanonical_base_with_consistent_digests() {
+    let owner = scope();
+    let store = MemoryStateStore::new();
+    for run in ["a", "b"] {
+        store
+            .admit(&owner, admission(run, run, run, "start", "1").await)
+            .await
+            .unwrap();
+    }
+    let base = store.export_checkpoint(&owner).unwrap();
+    let mut reordered = serde_json::to_value(&base).unwrap();
+    reordered["sessions"].as_array_mut().unwrap().swap(0, 1);
+
+    let (index, records) = base.clone().split_records().unwrap();
+    let mut changed_index: Value = serde_json::from_str(index.as_json()).unwrap();
+    changed_index["checkpoint"]["sessions"]
+        .as_array_mut()
+        .unwrap()
+        .swap(0, 1);
+    changed_index["complete_digest"] = serde_json::to_value(canonical_digest(&reordered)).unwrap();
+    let decode = || {
+        CheckpointRecordIndex::from_json(
+            &changed_index.to_string(),
+            &owner,
+            &canonical_digest(&changed_index),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        decode().restore(records.clone()).unwrap_err().code,
+        ErrorCode::InvalidSnapshot
+    );
+
+    store
+        .acquire_lease(&owner, &id("a"), &id("worker"), 100, 50)
+        .await
+        .unwrap();
+    let update = store
+        .export_checkpoint(&owner)
+        .unwrap()
+        .delta_since(&base)
+        .unwrap()
+        .0;
+    assert_eq!(
+        decode()
+            .restore_with_deltas(records, vec![update])
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSnapshot,
     );
 }

@@ -252,6 +252,7 @@ impl CheckpointRecordIndex {
             complete_digest,
             ..
         } = self.data;
+        validate_base_order(&base)?;
         let mut available = BTreeMap::new();
         for record in records {
             if available
@@ -274,17 +275,6 @@ impl CheckpointRecordIndex {
             return Err(invalid("record_index.complete_digest"));
         }
 
-        let original_session_count = base.sessions.len();
-        let original_run_count = base.runs.len();
-        let original_legacy_count = base.legacy_runs.len();
-        if !matches!(
-            base.schema_version.as_str(),
-            STATE_STORE_CHECKPOINT_VERSION | LEGACY_CHECKPOINT_VERSION
-        ) || (base.schema_version == LEGACY_CHECKPOINT_VERSION
-            && (!base.executions.is_empty() || original_legacy_count != 0))
-        {
-            return Err(invalid("checkpoint_delta.base_version"));
-        }
         let mut sessions: BTreeMap<_, _> = base
             .sessions
             .drain(..)
@@ -295,26 +285,16 @@ impl CheckpointRecordIndex {
             .drain(..)
             .map(|run| (run.snapshot.run_id.clone(), run))
             .collect();
-        if sessions.len() != original_session_count || runs.len() != original_run_count {
-            return Err(invalid("checkpoint_delta.duplicate_base_entry"));
-        }
-        let mut executions = BTreeMap::new();
-        for execution in base.executions.drain(..) {
-            if executions
-                .insert(execution.run_id.clone(), execution)
-                .is_some()
-            {
-                return Err(invalid("checkpoint_delta.duplicate_execution"));
-            }
-        }
+        let mut executions: BTreeMap<_, _> = base
+            .executions
+            .drain(..)
+            .map(|execution| (execution.run_id.clone(), execution))
+            .collect();
         let mut hooks = BTreeMap::<_, Vec<_>>::new();
         for report in base.hook_observations.drain(..) {
             hooks.entry(report.run_id.clone()).or_default().push(report);
         }
         let mut legacy: BTreeSet<_> = base.legacy_runs.drain(..).collect();
-        if legacy.len() != original_legacy_count {
-            return Err(invalid("checkpoint_delta.legacy_runs"));
-        }
         if base.schema_version == LEGACY_CHECKPOINT_VERSION {
             legacy.extend(runs.keys().cloned());
         }
@@ -372,12 +352,16 @@ impl CheckpointRecordIndex {
                 if !changed.insert(hook.run_id.clone()) {
                     return Err(invalid("checkpoint_delta.duplicate_hook_run"));
                 }
-                let previous = hooks.remove(&hook.run_id);
-                let reports = hook.reports.apply(previous)?;
-                if reports.iter().any(|report| report.run_id != hook.run_id) {
+                if hook
+                    .reports
+                    .items
+                    .iter()
+                    .any(|report| report.run_id != hook.run_id)
+                {
                     return Err(invalid("checkpoint_delta.hook_run"));
                 }
-                hooks.insert(hook.run_id, reports);
+                let previous = hooks.remove(&hook.run_id);
+                hooks.insert(hook.run_id, hook.reports.apply(previous)?);
             }
             changed.clear();
             for execution in data.executions {
@@ -399,6 +383,9 @@ impl CheckpointRecordIndex {
             return Err(invalid("checkpoint_delta.extra_record"));
         }
         base.schema_version = if executions.is_empty() {
+            if !legacy.iter().eq(runs.keys()) {
+                return Err(invalid("checkpoint_delta.legacy_runs"));
+            }
             LEGACY_CHECKPOINT_VERSION
         } else {
             base.legacy_runs = legacy.into_iter().collect();
@@ -412,6 +399,40 @@ impl CheckpointRecordIndex {
         base.executions = executions.into_values().collect();
         restore_graph(base)
     }
+}
+
+// The legacy restore verifies its digest after normalizing the graph. A log
+// replays into that graph before validation, so its base must be in the same
+// stable order before checking the digest of the base alone.
+fn validate_base_order(base: &CheckpointData) -> Result<(), ContractError> {
+    let expected = if base.executions.is_empty() {
+        LEGACY_CHECKPOINT_VERSION
+    } else {
+        STATE_STORE_CHECKPOINT_VERSION
+    };
+    if base.schema_version != expected
+        || (expected == LEGACY_CHECKPOINT_VERSION && !base.legacy_runs.is_empty())
+        || base
+            .sessions
+            .windows(2)
+            .any(|pair| pair[0].snapshot.session_id >= pair[1].snapshot.session_id)
+        || base
+            .runs
+            .windows(2)
+            .any(|pair| pair[0].snapshot.run_id >= pair[1].snapshot.run_id)
+        || base
+            .executions
+            .windows(2)
+            .any(|pair| pair[0].run_id >= pair[1].run_id)
+        || base
+            .hook_observations
+            .windows(2)
+            .any(|pair| pair[0].run_id > pair[1].run_id)
+        || base.legacy_runs.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err(invalid("checkpoint_delta.base_canonical_form"));
+    }
+    Ok(())
 }
 
 impl<T> HistoryChange<T> {

@@ -367,7 +367,7 @@ impl<T> PartialEq for Shared<T> {
 // An older or unrelated sequence is represented by a complete replacement.
 #[derive(Clone)]
 struct AppendHistory<T> {
-    items: Vec<T>,
+    items: Arc<Vec<T>>,
     version: Arc<()>,
     previous: Weak<()>,
 }
@@ -375,7 +375,7 @@ struct AppendHistory<T> {
 impl<T> From<Vec<T>> for AppendHistory<T> {
     fn from(items: Vec<T>) -> Self {
         Self {
-            items,
+            items: Arc::new(items),
             version: Arc::new(()),
             previous: Weak::new(),
         }
@@ -388,11 +388,11 @@ impl<T> Default for AppendHistory<T> {
     }
 }
 
-impl<T> AppendHistory<T> {
+impl<T: Clone> AppendHistory<T> {
     fn extend(&mut self, items: impl IntoIterator<Item = T>) {
-        let before = self.items.len();
-        self.items.extend(items);
-        if self.items.len() != before {
+        let mut items = items.into_iter().peekable();
+        if items.peek().is_some() {
+            Arc::make_mut(&mut self.items).extend(items);
             self.previous = Arc::downgrade(&self.version);
             self.version = Arc::new(());
         }
@@ -401,7 +401,9 @@ impl<T> AppendHistory<T> {
     fn push(&mut self, item: T) {
         self.extend(std::iter::once(item));
     }
+}
 
+impl<T> AppendHistory<T> {
     fn as_slice(&self) -> &[T] {
         &self.items
     }
