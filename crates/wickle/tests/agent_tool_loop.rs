@@ -594,6 +594,13 @@ async fn cancelled_and_timed_out_compactors_cannot_adopt_late_results() {
             }
         );
         let before = f.base.store.load(&scope(), handle.run_id()).await.unwrap();
+        if !cancel {
+            assert!(matches!(
+                &before.snapshot.outcome.as_ref().unwrap().result,
+                OutcomeResult::Failed { failure }
+                    if failure.code.as_str() == "deadline_exceeded.context.operation_timeout"
+            ));
+        }
         assert!(before.snapshot.context_revision_ref.is_none());
         assert_eq!(f.model.calls.load(Ordering::SeqCst), 2);
         summary.release.add_permits(1);
@@ -907,9 +914,11 @@ async fn exhausted_model_capacity_does_not_start_an_auxiliary_compaction() {
     let handle = f
         .start(&create_agent(f.profile.clone(), bindings).unwrap())
         .await;
-    assert_ne!(
-        f.outcome(&handle).await.result.status(),
-        RunStatus::Succeeded
+    assert_eq!(
+        f.outcome(&handle).await.result,
+        OutcomeResult::Exhausted {
+            budget: BudgetKind::ModelCalls
+        }
     );
     assert_eq!(f.model.calls.load(Ordering::SeqCst), 2);
     assert_eq!(f.model.compactions.load(Ordering::SeqCst), 0);

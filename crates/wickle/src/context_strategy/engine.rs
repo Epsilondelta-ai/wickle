@@ -458,10 +458,7 @@ pub(super) async fn bounded<T>(
     {
         return Err(match services.budget.check_boundary().await {
             Err(error) => error,
-            Ok(()) => context_error(
-                ErrorCode::ContextCompactionFailed,
-                "context.operation_timeout",
-            ),
+            Ok(()) => context_error(ErrorCode::DeadlineExceeded, "context.operation_timeout"),
         });
     }
     result
