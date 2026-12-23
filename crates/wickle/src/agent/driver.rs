@@ -1562,6 +1562,12 @@ fn deadline_failure(path: &str) -> OutcomeResult {
         "context_source.operation" => "context_source.operation",
         "context_source.run" => "context_source.run",
         "agent.admission" => "agent.admission",
+        "agent.read" => "agent.read",
+        "components.bind" => "components.bind",
+        "hooks.run" => "hooks.run",
+        "hooks.operation" => "hooks.operation",
+        "input_binding" => "input_binding",
+        "policy" => "policy",
         "tool.execution" => "tool.execution",
         "tool.policy" => "tool.policy",
         "tool.reconcile" => "tool.reconcile",
@@ -1590,13 +1596,14 @@ mod termination_tests {
 
     #[test]
     fn terminal_deadline_uses_a_known_stage_and_never_trusts_an_elapsed_path() {
-        let outcome =
-            outcome_for_budget_error(&fail(ErrorCode::DeadlineExceeded, "context.operation"));
-        assert!(matches!(
-            outcome,
-            OutcomeResult::Failed { failure }
-                if failure.code.as_str() == "deadline_exceeded.context.operation"
-        ));
+        for path in ["context.operation", "agent.read", "components.bind"] {
+            let outcome = outcome_for_budget_error(&fail(ErrorCode::DeadlineExceeded, path));
+            assert!(matches!(
+                outcome,
+                OutcomeResult::Failed { failure }
+                    if failure.code.as_str() == format!("deadline_exceeded.{path}")
+            ));
+        }
         assert!(matches!(
             outcome_for_budget_error(&fail(ErrorCode::DeadlineExceeded, "budget.elapsed")),
             OutcomeResult::Failed { failure }
