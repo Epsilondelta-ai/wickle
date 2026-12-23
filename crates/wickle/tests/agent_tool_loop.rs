@@ -914,9 +914,11 @@ async fn exhausted_model_capacity_does_not_start_an_auxiliary_compaction() {
     let handle = f
         .start(&create_agent(f.profile.clone(), bindings).unwrap())
         .await;
-    assert_ne!(
-        f.outcome(&handle).await.result.status(),
-        RunStatus::Succeeded
+    assert_eq!(
+        f.outcome(&handle).await.result,
+        OutcomeResult::Exhausted {
+            budget: BudgetKind::ModelCalls
+        }
     );
     assert_eq!(f.model.calls.load(Ordering::SeqCst), 2);
     assert_eq!(f.model.compactions.load(Ordering::SeqCst), 0);

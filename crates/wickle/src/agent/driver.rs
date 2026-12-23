@@ -596,12 +596,6 @@ impl Agent {
             {
                 (outcome_for_budget_error(&error), vec![])
             }
-            Err(error)
-                if error.code == ErrorCode::ContextCompactionFailed
-                    && error.path == "context.operation_timeout" =>
-            {
-                (deadline_failure(&error.path), vec![])
-            }
             Err(error) => (failed(&enum_name(&error.code)), vec![]),
         };
         self.finish(
@@ -1548,13 +1542,11 @@ pub(super) fn enum_name(value: &impl serde::Serialize) -> String {
 }
 fn outcome_for_budget_error(error: &ContractError) -> OutcomeResult {
     let budget = match (error.code, error.path.as_str()) {
-        (ErrorCode::DeadlineExceeded | ErrorCode::BudgetExceeded, "budget.elapsed") => {
-            BudgetKind::Elapsed
-        }
         (ErrorCode::BudgetExceeded, "budget.model_calls") => BudgetKind::ModelCalls,
         (ErrorCode::BudgetExceeded, "budget.tool_attempts") => BudgetKind::ToolAttempts,
         (ErrorCode::BudgetExceeded, "budget.repair_attempts") => BudgetKind::RepairAttempts,
         (ErrorCode::BudgetExceeded, "budget.recovery_attempts") => BudgetKind::RecoveryAttempts,
+        // finish_inner measures elapsed time independently of callback errors.
         (ErrorCode::DeadlineExceeded, path) => return deadline_failure(path),
         _ => return failed(&enum_name(&error.code)),
     };
@@ -1562,16 +1554,25 @@ fn outcome_for_budget_error(error: &ContractError) -> OutcomeResult {
 }
 
 fn deadline_failure(path: &str) -> OutcomeResult {
-    if path.split('.').all(|part| {
-        !part.is_empty()
-            && part
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
-    }) {
-        failed(&format!("deadline_exceeded.{path}"))
-    } else {
-        failed("deadline_exceeded")
-    }
+    let stage = match path {
+        "artifact.operation" => "artifact.operation",
+        "skills.operation" => "skills.operation",
+        "context.operation" => "context.operation",
+        "context.operation_timeout" => "context.operation_timeout",
+        "context_source.operation" => "context_source.operation",
+        "context_source.run" => "context_source.run",
+        "agent.admission" => "agent.admission",
+        "tool.execution" => "tool.execution",
+        "tool.policy" => "tool.policy",
+        "tool.reconcile" => "tool.reconcile",
+        "verification.callback" => "verification.callback",
+        "model.deadline" => "model.deadline",
+        "model.routing" => "model.routing",
+        "model.routing_callback" => "model.routing_callback",
+        "model.policy" => "model.policy",
+        _ => return failed("deadline_exceeded"),
+    };
+    failed(&format!("deadline_exceeded.{stage}"))
 }
 
 pub(super) fn failed(code: &str) -> OutcomeResult {
@@ -1588,7 +1589,7 @@ mod termination_tests {
     use super::*;
 
     #[test]
-    fn terminal_deadline_records_the_stage_or_exhausted_execution_budget() {
+    fn terminal_deadline_uses_a_known_stage_and_never_trusts_an_elapsed_path() {
         let outcome =
             outcome_for_budget_error(&fail(ErrorCode::DeadlineExceeded, "context.operation"));
         assert!(matches!(
@@ -1598,9 +1599,8 @@ mod termination_tests {
         ));
         assert!(matches!(
             outcome_for_budget_error(&fail(ErrorCode::DeadlineExceeded, "budget.elapsed")),
-            OutcomeResult::Exhausted {
-                budget: BudgetKind::Elapsed
-            }
+            OutcomeResult::Failed { failure }
+                if failure.code.as_str() == "deadline_exceeded"
         ));
         assert!(matches!(
             outcome_for_budget_error(&fail(ErrorCode::BudgetExceeded, "budget.recovery_attempts")),

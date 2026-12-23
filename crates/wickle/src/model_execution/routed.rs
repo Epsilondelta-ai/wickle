@@ -763,14 +763,15 @@ async fn external<T>(
         result = AssertUnwindSafe(future).catch_unwind() => result
             .map_err(|_| failure(code, "model.routing_callback"))?
             .map_err(|error| {
-                if error.code == ErrorCode::DeadlineExceeded
-                    || (error.code == ErrorCode::ContextCompactionFailed
-                        && error.path == "context.operation_timeout")
-                {
-                    error
-                } else {
-                    failure(error.code, "model.routing_callback")
-                }
+                let stage = match (error.code, error.path.as_str()) {
+                    (ErrorCode::DeadlineExceeded, "context.operation_timeout") => "context.operation_timeout",
+                    (ErrorCode::BudgetExceeded, "context.model_reserve" | "budget.model_calls") => "budget.model_calls",
+                    (ErrorCode::BudgetExceeded, "budget.tool_attempts") => "budget.tool_attempts",
+                    (ErrorCode::BudgetExceeded, "budget.repair_attempts") => "budget.repair_attempts",
+                    (ErrorCode::BudgetExceeded, "budget.recovery_attempts") => "budget.recovery_attempts",
+                    _ => "model.routing_callback",
+                };
+                failure(error.code, stage)
             }),
     }
 }

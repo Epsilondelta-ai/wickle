@@ -96,12 +96,15 @@ impl ContextRuntime {
             let prior: ContextDecision = serde_json::from_value(record.value().clone())
                 .map_err(|_| context_error(ErrorCode::InvalidSnapshot, "context.decision"))?;
             if prior.request_id == request_id {
-                return Err(context_error(
-                    prior
-                        .failure
-                        .unwrap_or(ErrorCode::ContextCompactionNoReduction),
-                    "context.completed_decision",
-                ));
+                let code = prior
+                    .failure
+                    .unwrap_or(ErrorCode::ContextCompactionNoReduction);
+                let path = if code == ErrorCode::DeadlineExceeded {
+                    "context.operation_timeout"
+                } else {
+                    "context.completed_decision"
+                };
+                return Err(context_error(code, path));
             }
         }
         if saved.snapshot.context_decisions.len() as u64 >= self.limits.max_compactions {
