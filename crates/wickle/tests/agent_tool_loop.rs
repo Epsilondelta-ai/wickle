@@ -594,6 +594,13 @@ async fn cancelled_and_timed_out_compactors_cannot_adopt_late_results() {
             }
         );
         let before = f.base.store.load(&scope(), handle.run_id()).await.unwrap();
+        if !cancel {
+            assert!(matches!(
+                &before.snapshot.outcome.as_ref().unwrap().result,
+                OutcomeResult::Failed { failure }
+                    if failure.code.as_str() == "deadline_exceeded.context.operation_timeout"
+            ));
+        }
         assert!(before.snapshot.context_revision_ref.is_none());
         assert_eq!(f.model.calls.load(Ordering::SeqCst), 2);
         summary.release.add_permits(1);

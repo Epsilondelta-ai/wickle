@@ -760,7 +760,18 @@ async fn external<T>(
         stopped = budget.wait_for_cancellation_or_deadline() => match stopped {
             Err(error) => Err(error), Ok(()) => Err(failure(ErrorCode::DeadlineExceeded, "model.routing")),
         },
-        result = AssertUnwindSafe(future).catch_unwind() => result.map_err(|_| failure(code, "model.routing_callback"))?.map_err(|error| failure(error.code, "model.routing_callback")),
+        result = AssertUnwindSafe(future).catch_unwind() => result
+            .map_err(|_| failure(code, "model.routing_callback"))?
+            .map_err(|error| {
+                if error.code == ErrorCode::DeadlineExceeded
+                    || (error.code == ErrorCode::ContextCompactionFailed
+                        && error.path == "context.operation_timeout")
+                {
+                    error
+                } else {
+                    failure(error.code, "model.routing_callback")
+                }
+            }),
     }
 }
 
