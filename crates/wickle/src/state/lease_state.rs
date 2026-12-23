@@ -28,13 +28,45 @@ impl MemoryStateStore {
         Ok(state
             .runs
             .iter()
-            .map(|(run_id, run)| RunLeaseState {
-                run_id: run_id.clone(),
-                status: run.snapshot.status,
-                last_fencing_token: run.last_fencing_token,
-                lease: run.lease.clone(),
-            })
+            .map(|(run_id, run)| lease_state(run_id, run))
             .collect())
+    }
+
+    /// Export only one run's lease metadata for a trusted storage adapter.
+    /// An absent run has no lease row.
+    pub fn export_run_lease_state(
+        &self,
+        scope: &Scope,
+        run_id: &Id,
+    ) -> Result<Option<RunLeaseState>, ContractError> {
+        let scopes = self.lock()?;
+        Ok(scopes
+            .get(&scope_key(scope))
+            .and_then(|state| state.runs.get(run_id))
+            .map(|run| lease_state(run_id, run)))
+    }
+
+    /// Apply the authoritative expiry for one run to a private working store.
+    /// The identity and presence of the corresponding run must match.
+    pub fn hydrate_run_lease_state(
+        &mut self,
+        scope: &Scope,
+        run_id: &Id,
+        authoritative: Option<&RunLeaseState>,
+    ) -> Result<(), ContractError> {
+        let mut scopes = self.lock()?;
+        let run = scopes
+            .get_mut(&scope_key(scope))
+            .and_then(|state| state.runs.get_mut(run_id));
+        match (run, authoritative) {
+            (None, None) => Ok(()),
+            (Some(run), Some(entry)) if &entry.run_id == run_id => {
+                validate_lease_identity(scope, run, entry)?;
+                run.lease = entry.lease.clone();
+                Ok(())
+            }
+            _ => Err(error(ErrorCode::InvalidSnapshot, "lease_states.run")),
+        }
     }
 
     /// Hydrate expiries from a trusted adapter's authoritative lease metadata.
@@ -62,22 +94,7 @@ impl MemoryStateStore {
                 .runs
                 .get(&entry.run_id)
                 .ok_or_else(|| error(ErrorCode::InvalidSnapshot, "lease_states.run"))?;
-            if entry.status != run.snapshot.status
-                || entry.last_fencing_token != run.last_fencing_token
-            {
-                return Err(error(ErrorCode::InvalidSnapshot, "lease_states.identity"));
-            }
-            match (&run.lease, &entry.lease) {
-                (None, None) => {}
-                (Some(current), Some(incoming))
-                    if !entry.status.is_terminal()
-                        && incoming.scope == *scope
-                        && incoming.run_id == entry.run_id
-                        && incoming.owner == current.owner
-                        && incoming.fencing_token == current.fencing_token
-                        && incoming.fencing_token == entry.last_fencing_token => {}
-                _ => return Err(error(ErrorCode::InvalidSnapshot, "lease_states.ownership")),
-            }
+            validate_lease_identity(scope, run, entry)?;
         }
         for entry in leases {
             state
@@ -87,5 +104,38 @@ impl MemoryStateStore {
                 .lease = entry.lease.clone();
         }
         Ok(())
+    }
+}
+
+fn lease_state(run_id: &Id, run: &RunState) -> RunLeaseState {
+    RunLeaseState {
+        run_id: run_id.clone(),
+        status: run.snapshot.status,
+        last_fencing_token: run.last_fencing_token,
+        lease: run.lease.clone(),
+    }
+}
+
+fn validate_lease_identity(
+    scope: &Scope,
+    run: &RunState,
+    entry: &RunLeaseState,
+) -> Result<(), ContractError> {
+    if entry.status != run.snapshot.status || entry.last_fencing_token != run.last_fencing_token {
+        return Err(error(ErrorCode::InvalidSnapshot, "lease_states.identity"));
+    }
+    match (&run.lease, &entry.lease) {
+        (None, None) => Ok(()),
+        (Some(current), Some(incoming))
+            if !entry.status.is_terminal()
+                && incoming.scope == *scope
+                && incoming.run_id == entry.run_id
+                && incoming.owner == current.owner
+                && incoming.fencing_token == current.fencing_token
+                && incoming.fencing_token == entry.last_fencing_token =>
+        {
+            Ok(())
+        }
+        _ => Err(error(ErrorCode::InvalidSnapshot, "lease_states.ownership")),
     }
 }
