@@ -814,3 +814,64 @@ async fn checkpoint_delta_rejects_a_noncanonical_base_with_consistent_digests() 
         ErrorCode::InvalidSnapshot,
     );
 }
+
+#[tokio::test]
+async fn scoped_lease_hydration_preserves_other_runs_and_rejects_wrong_identity() {
+    let store = MemoryStateStore::new();
+    let owner = scope();
+    for run in ["a", "b"] {
+        store
+            .admit(&owner, admission(run, run, run, "start", "1").await)
+            .await
+            .unwrap();
+        store
+            .acquire_lease(&owner, &id(run), &id("worker"), 100, 50)
+            .await
+            .unwrap();
+    }
+    let a = id("a");
+    let b = id("b");
+    let untouched = store.export_run_lease_state(&owner, &b).unwrap().unwrap();
+    let mut update = store.export_run_lease_state(&owner, &a).unwrap().unwrap();
+    update.lease.as_mut().unwrap().expires_at_ms = 125;
+    let mut working = MemoryStateStore::from_checkpoint(store.export_checkpoint(&owner).unwrap());
+    working
+        .hydrate_run_lease_state(&owner, &a, Some(&update))
+        .unwrap();
+    assert_eq!(
+        working.export_run_lease_state(&owner, &a).unwrap(),
+        Some(update.clone())
+    );
+    assert_eq!(
+        working.export_run_lease_state(&owner, &b).unwrap(),
+        Some(untouched.clone())
+    );
+
+    assert_eq!(
+        working
+            .hydrate_run_lease_state(&owner, &a, Some(&untouched))
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSnapshot,
+    );
+    assert_eq!(
+        working
+            .hydrate_run_lease_state(&owner, &a, None)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSnapshot,
+    );
+    assert_eq!(
+        working.export_run_lease_state(&owner, &a).unwrap(),
+        Some(update)
+    );
+    assert!(
+        working
+            .export_run_lease_state(&owner, &id("absent"))
+            .unwrap()
+            .is_none()
+    );
+    working
+        .hydrate_run_lease_state(&owner, &id("absent"), None)
+        .unwrap();
+}
