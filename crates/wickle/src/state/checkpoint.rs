@@ -8,6 +8,9 @@ use serde::{
     ser::{SerializeMap, SerializeSeq},
 };
 
+mod delta;
+pub use delta::{CheckpointDelta, STATE_STORE_CHECKPOINT_DELTA_VERSION};
+
 /// Version of the protected, scope-local memory-store checkpoint format.
 pub const STATE_STORE_CHECKPOINT_VERSION: &str = "wickle.state-store.v2";
 const LEGACY_CHECKPOINT_VERSION: &str = "wickle.state-store.v1";
@@ -71,7 +74,7 @@ impl StateStoreCheckpoint {
             } else {
                 STATE_STORE_CHECKPOINT_VERSION
             },
-            executions: self.state.executions.values().collect(),
+            executions: self.state.executions.values().map(Deref::deref).collect(),
             legacy_runs: if self.state.executions.is_empty() {
                 Vec::new()
             } else {
@@ -108,7 +111,12 @@ impl StateStoreCheckpoint {
                     value: record.value(),
                 })
                 .collect(),
-            hook_observations: self.state.hook_observations.values().flatten().collect(),
+            hook_observations: self
+                .state
+                .hook_observations
+                .values()
+                .flat_map(|reports| reports.iter())
+                .collect(),
         }
     }
 }
@@ -123,24 +131,36 @@ struct CanonicalCheckpoint<'a>(&'a StateStoreCheckpoint);
 
 impl Serialize for CanonicalCheckpoint<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let serde_json::Value::Object(metadata) =
-            serde_json::to_value(self.0.view(false)).map_err(serde::ser::Error::custom)?
-        else {
-            return Err(serde::ser::Error::custom("expected checkpoint fields"));
-        };
-        let mut output = serializer.serialize_map(Some(metadata.len()))?;
-        for (key, value) in metadata.iter().collect::<BTreeMap<_, _>>() {
-            if key == "records" {
-                output.serialize_entry(key, &CanonicalRecords(&self.0.state.records))?;
-            } else {
-                output.serialize_entry(key, &CanonicalValue(value))?;
-            }
-        }
-        output.end()
+        serialize_checkpoint(
+            &self.0.view(false),
+            &CanonicalRecords(&self.0.state.records),
+            serializer,
+        )
     }
 }
 
-struct CanonicalRecords<'a>(&'a BTreeMap<RecordKey, ProtectedRecord>);
+fn serialize_checkpoint<S: Serializer>(
+    metadata: &impl Serialize,
+    records: &impl Serialize,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let Value::Object(metadata) =
+        serde_json::to_value(metadata).map_err(serde::ser::Error::custom)?
+    else {
+        return Err(serde::ser::Error::custom("expected checkpoint fields"));
+    };
+    let mut output = serializer.serialize_map(Some(metadata.len()))?;
+    for (key, value) in metadata.iter().collect::<BTreeMap<_, _>>() {
+        if key == "records" {
+            output.serialize_entry(key, records)?;
+        } else {
+            output.serialize_entry(key, &CanonicalValue(value))?;
+        }
+    }
+    output.end()
+}
+
+struct CanonicalRecords<'a>(&'a OrdMap<RecordKey, ProtectedRecord>);
 
 impl Serialize for CanonicalRecords<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -163,7 +183,7 @@ impl Serialize for CanonicalRecords<'_> {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CheckpointData {
     schema_version: String,
@@ -171,20 +191,20 @@ struct CheckpointData {
     sessions: Vec<SessionData>,
     runs: Vec<RunData>,
     records: Vec<RecordData>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     hook_observations: Vec<crate::HookObservation>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     executions: Vec<crate::ExecutionHistory>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     legacy_runs: Vec<Id>,
 }
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SessionData {
     snapshot: SessionSnapshot,
     messages: Vec<Message>,
 }
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RunData {
     snapshot: RunSnapshot,
@@ -192,7 +212,7 @@ struct RunData {
     lease: Option<LeaseData>,
     last_fencing_token: u64,
 }
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RecordData {
     reference: RecordRef,
@@ -377,7 +397,8 @@ impl StateStoreCheckpoint {
     ) -> Result<(CheckpointRecordIndex, Vec<ProtectedRecord>), ContractError> {
         let complete_digest = self.digest();
         let records: Vec<_> = std::mem::take(&mut self.state.records)
-            .into_values()
+            .into_iter()
+            .map(|(_, record)| record)
             .collect();
         let references: Vec<_> = records
             .iter()
@@ -502,8 +523,9 @@ fn restore_graph(data: CheckpointData) -> Result<StateStoreCheckpoint, ContractE
                 session.snapshot.session_id.clone(),
                 SessionState {
                     snapshot: session.snapshot,
-                    messages: session.messages,
-                },
+                    messages: session.messages.into(),
+                }
+                .into(),
             )
             .is_some()
         {
@@ -564,10 +586,11 @@ fn restore_graph(data: CheckpointData) -> Result<StateStoreCheckpoint, ContractE
                 run_id,
                 RunState {
                     snapshot: run.snapshot,
-                    events: run.events,
+                    events: run.events.into(),
                     lease: run.lease.map(Into::into),
                     last_fencing_token: run.last_fencing_token,
-                },
+                }
+                .into(),
             )
             .is_some()
         {
@@ -659,7 +682,7 @@ fn restore_graph(data: CheckpointData) -> Result<StateStoreCheckpoint, ContractE
 
         if state
             .executions
-            .insert(execution.run_id.clone(), execution)
+            .insert(execution.run_id.clone(), execution.into())
             .is_some()
         {
             return Err(invalid("checkpoint.duplicate_execution"));
@@ -685,8 +708,8 @@ fn restore_graph(data: CheckpointData) -> Result<StateStoreCheckpoint, ContractE
         }
         reports.push(report);
     }
-    state.message_ids = message_ids;
-    state.event_ids = event_ids;
+    state.message_ids = message_ids.into_iter().collect();
+    state.event_ids = event_ids.into_iter().collect();
     if data.schema_version == LEGACY_CHECKPOINT_VERSION {
         state.legacy_runs = state.runs.keys().cloned().collect();
     } else {
@@ -697,7 +720,7 @@ fn restore_graph(data: CheckpointData) -> Result<StateStoreCheckpoint, ContractE
                 .ok_or_else(|| invalid("checkpoint.legacy_run"))?;
             if !run.snapshot.status.is_terminal()
                 || state.executions.contains_key(&id)
-                || !state.legacy_runs.insert(id)
+                || state.legacy_runs.insert(id).is_some()
             {
                 return Err(invalid("checkpoint.legacy_run"));
             }

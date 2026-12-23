@@ -2,9 +2,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     num::NonZeroU64,
-    sync::{Arc, Mutex, MutexGuard},
+    ops::{Deref, DerefMut},
+    sync::{Arc, Mutex, MutexGuard, Weak},
 };
 
+use im::{OrdMap, OrdSet};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -20,7 +22,10 @@ mod recovery_state;
 mod skill_state;
 mod source_state;
 mod verification_state;
-pub use checkpoint::{CheckpointRecordIndex, STATE_STORE_CHECKPOINT_VERSION, StateStoreCheckpoint};
+pub use checkpoint::{
+    CheckpointDelta, CheckpointRecordIndex, STATE_STORE_CHECKPOINT_DELTA_VERSION,
+    STATE_STORE_CHECKPOINT_VERSION, StateStoreCheckpoint,
+};
 use hook_state::{validate_hook_observation, validate_hook_snapshot, validate_hook_transition};
 pub use lease_state::RunLeaseState;
 use source_state::{validate_source_snapshot, validate_source_transition};
@@ -315,27 +320,122 @@ type RecordKey = (Id, u64);
 
 #[derive(Clone, Default)]
 struct ScopeState {
-    sessions: BTreeMap<Id, SessionState>,
-    runs: BTreeMap<Id, RunState>,
-    requests: BTreeMap<(Id, Id), Id>,
-    records: BTreeMap<RecordKey, ProtectedRecord>,
-    event_ids: BTreeSet<Id>,
-    message_ids: BTreeSet<Id>,
-    hook_observations: BTreeMap<Id, Vec<crate::HookObservation>>,
-    executions: BTreeMap<Id, crate::ExecutionHistory>,
-    legacy_runs: BTreeSet<Id>,
+    sessions: OrdMap<Id, Shared<SessionState>>,
+    runs: OrdMap<Id, Shared<RunState>>,
+    requests: OrdMap<(Id, Id), Id>,
+    records: OrdMap<RecordKey, ProtectedRecord>,
+    event_ids: OrdSet<Id>,
+    message_ids: OrdSet<Id>,
+    hook_observations: OrdMap<Id, Shared<AppendHistory<crate::HookObservation>>>,
+    executions: OrdMap<Id, Shared<crate::ExecutionHistory>>,
+    legacy_runs: OrdSet<Id>,
+}
+
+// Copying a scope copies its persistent map roots. A mutation copies only
+// the modified value and the map nodes on the path to it.
+#[derive(Clone, Default)]
+struct Shared<T>(Arc<T>);
+
+impl<T> From<T> for Shared<T> {
+    fn from(value: T) -> Self {
+        Self(Arc::new(value))
+    }
+}
+
+impl<T> Deref for Shared<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Clone> DerefMut for Shared<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<T> PartialEq for Shared<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+// An append changes the identity of the sequence. A checkpoint that still
+// owns the previous identity can use the new suffix without scanning history.
+// An older or unrelated sequence is represented by a complete replacement.
+#[derive(Clone)]
+struct AppendHistory<T> {
+    items: Arc<Vec<T>>,
+    version: Arc<()>,
+    previous: Weak<()>,
+}
+
+impl<T> From<Vec<T>> for AppendHistory<T> {
+    fn from(items: Vec<T>) -> Self {
+        Self {
+            items: Arc::new(items),
+            version: Arc::new(()),
+            previous: Weak::new(),
+        }
+    }
+}
+
+impl<T> Default for AppendHistory<T> {
+    fn default() -> Self {
+        Vec::new().into()
+    }
+}
+
+impl<T: Clone> AppendHistory<T> {
+    fn extend(&mut self, items: impl IntoIterator<Item = T>) {
+        let mut items = items.into_iter().peekable();
+        if items.peek().is_some() {
+            Arc::make_mut(&mut self.items).extend(items);
+            self.previous = Arc::downgrade(&self.version);
+            self.version = Arc::new(());
+        }
+    }
+
+    fn push(&mut self, item: T) {
+        self.extend(std::iter::once(item));
+    }
+}
+
+impl<T> AppendHistory<T> {
+    fn as_slice(&self) -> &[T] {
+        &self.items
+    }
+}
+
+impl<T> Deref for AppendHistory<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a AppendHistory<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
 }
 
 #[derive(Clone)]
 struct SessionState {
     snapshot: SessionSnapshot,
-    messages: Vec<Message>,
+    messages: AppendHistory<Message>,
 }
 
 #[derive(Clone)]
 struct RunState {
     snapshot: RunSnapshot,
-    events: Vec<RunEvent>,
+    events: AppendHistory<RunEvent>,
     lease: Option<RunLease>,
     last_fencing_token: u64,
 }
@@ -517,7 +617,8 @@ impl StateStore for MemoryStateStore {
                 previous_sequence,
                 &input.messages,
             )?;
-            let mut messages = previous_session.map_or_else(Vec::new, |s| s.messages.clone());
+            let mut messages =
+                previous_session.map_or_else(AppendHistory::default, |s| s.messages.clone());
             messages.extend(input.messages);
             let session = SessionSnapshot {
                 schema_version: SessionSchemaVersion::V1,
@@ -532,7 +633,7 @@ impl StateStore for MemoryStateStore {
             let result = StoredRun {
                 snapshot: input.snapshot.clone(),
                 session: session.clone(),
-                messages: messages.clone(),
+                messages: messages.to_vec(),
             };
             let execution = execution::initial_history(
                 &input.snapshot,
@@ -544,7 +645,7 @@ impl StateStore for MemoryStateStore {
             let state = scopes.entry(scope_key(scope)).or_default();
             state
                 .executions
-                .insert(input.snapshot.run_id.clone(), execution);
+                .insert(input.snapshot.run_id.clone(), execution.into());
             state.records.extend(additions);
             state
                 .message_ids
@@ -560,16 +661,18 @@ impl StateStore for MemoryStateStore {
                 SessionState {
                     snapshot: session,
                     messages,
-                },
+                }
+                .into(),
             );
             state.runs.insert(
                 input.snapshot.run_id.clone(),
                 RunState {
                     snapshot: input.snapshot,
-                    events: input.events,
+                    events: input.events.into(),
                     lease: None,
                     last_fencing_token: 0,
-                },
+                }
+                .into(),
             );
             Ok(AdmissionResult {
                 created: true,
@@ -761,7 +864,7 @@ impl StateStore for MemoryStateStore {
             Ok(state
                 .hook_observations
                 .get(run_id)
-                .cloned()
+                .map(|reports| reports.to_vec())
                 .unwrap_or_default())
         })
     }
@@ -810,6 +913,7 @@ fn run_mut<'a>(
     scopes
         .get_mut(&scope_key(scope))
         .and_then(|state| state.runs.get_mut(run_id))
+        .map(DerefMut::deref_mut)
         .ok_or_else(not_found)
 }
 
@@ -822,7 +926,7 @@ fn stored_run(state: &ScopeState, run_id: &Id) -> Result<StoredRun, ContractErro
     Ok(StoredRun {
         snapshot: run.snapshot.clone(),
         session: session.snapshot.clone(),
-        messages: session.messages.clone(),
+        messages: session.messages.to_vec(),
     })
 }
 
@@ -1636,7 +1740,7 @@ fn validate_events(
             .get(&snapshot.run_id)
             .ok_or_else(not_found)?
             .events
-            .clone();
+            .to_vec();
         history_events.extend_from_slice(events);
         interruption_state::validate_history_events(state, additions, snapshot, &history_events)?;
     }
@@ -2393,7 +2497,7 @@ impl MemoryStateStore {
         let result = StoredRun {
             snapshot: input.snapshot.clone(),
             session: session_snapshot.clone(),
-            messages: messages.clone(),
+            messages: messages.to_vec(),
         };
         let mut execution = state
             .executions
@@ -2431,7 +2535,7 @@ impl MemoryStateStore {
             .get_mut(&scope_key(scope))
             .expect("validated namespace");
         if let Some(execution) = execution {
-            state.executions.insert(run_id.clone(), execution);
+            state.executions.insert(run_id.clone(), execution.into());
         }
 
         state.records.extend(additions);
@@ -2446,7 +2550,8 @@ impl MemoryStateStore {
             SessionState {
                 snapshot: session_snapshot,
                 messages,
-            },
+            }
+            .into(),
         );
         let run = state.runs.get_mut(run_id).expect("validated run");
         run.snapshot = input.snapshot;
