@@ -100,6 +100,29 @@ async fn hook_reports_append_after_completion_without_mutating_the_run_or_event_
             .unwrap(),
         events
     );
+    let mut without_report = image.clone();
+    let last = without_report["hook_observations"]
+        .as_array_mut()
+        .unwrap()
+        .pop()
+        .unwrap();
+    let prior = restore(&without_report).unwrap();
+    let base = prior.export_checkpoint(&scope()).unwrap();
+    prior
+        .record_hook_observation(
+            &scope(),
+            handle.run_id(),
+            serde_json::from_value(last).unwrap(),
+        )
+        .await
+        .unwrap();
+    let after = prior.export_checkpoint(&scope()).unwrap();
+    let (delta, added) = after.delta_since(&base).unwrap();
+    assert!(added.is_empty());
+    let (index, records) = base.split_records().unwrap();
+    let replayed = index.restore_with_deltas(records, vec![delta]).unwrap();
+    assert_eq!(replayed.digest(), checkpoint.digest());
+
     let mut duplicate = image.clone();
     let report = duplicate["hook_observations"][0].clone();
     duplicate["hook_observations"]

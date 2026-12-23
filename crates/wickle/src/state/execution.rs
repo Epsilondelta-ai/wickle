@@ -421,12 +421,16 @@ impl ExecutionTransactions for MemoryStateStore {
             if !state.runs.contains_key(run_id) {
                 return Err(not_found());
             }
-            state.executions.get(run_id).cloned().ok_or_else(|| {
-                error(
-                    ErrorCode::CapabilityUnsupported,
-                    "execution.legacy_checkpoint",
-                )
-            })
+            state
+                .executions
+                .get(run_id)
+                .map(|history| (**history).clone())
+                .ok_or_else(|| {
+                    error(
+                        ErrorCode::CapabilityUnsupported,
+                        "execution.legacy_checkpoint",
+                    )
+                })
         })
     }
     fn submit_control_command<'a>(

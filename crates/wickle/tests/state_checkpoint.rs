@@ -460,3 +460,287 @@ async fn version_scope_and_trusted_digest_are_independent_restore_guards() {
         ErrorCode::UnsupportedSchemaVersion
     );
 }
+
+#[tokio::test]
+async fn checkpoint_delta_replays_committed_state_and_folds_into_the_existing_index() {
+    let owner = scope();
+    let store = MemoryStateStore::new();
+    let mut base_input = admission("base", "base-request", "base-session", "base", "1").await;
+    base_input.records.push(ProtectedRecord::new(
+        id("base-private"),
+        1,
+        json!({"z": [1.0, -0.0, {"β": true, "a": null}]}),
+    ));
+    store.admit(&owner, base_input).await.unwrap();
+    let mut previous = store.export_checkpoint(&owner).unwrap();
+    let (index, mut records) = previous.clone().split_records().unwrap();
+    let mut deltas = Vec::new();
+    let mut encoded = Vec::new();
+
+    // Exercise overlapping histories with seeded operation input. Compare the
+    // replayed checkpoint to the live validated store after every write.
+    let mut seed = 0x71be6951_u32;
+    for step in 0..16 {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        let run_id = format!("run-{step}");
+        let session_id = format!("session-{step}");
+        let input = admission(&run_id, &run_id, &session_id, "new request", "1").await;
+        let run_id = id(&run_id);
+        store.admit(&owner, input).await.unwrap();
+        save_delta(&store, &owner, &mut previous, &mut encoded, &mut records);
+
+        let lease = store
+            .acquire_lease(&owner, &run_id, &id("worker"), 100, 50)
+            .await
+            .unwrap();
+        save_delta(&store, &owner, &mut previous, &mut encoded, &mut records);
+        let snapshot = store.load(&owner, &run_id).await.unwrap().snapshot;
+        let mut transition = prepared(&snapshot, lease.clone(), 101);
+        transition.records.push(ProtectedRecord::new(
+            id(&format!("private-{step}")),
+            1,
+            json!({"seed": seed, "unicode": "약속"}),
+        ));
+        store.commit(&owner, &run_id, transition).await.unwrap();
+        save_delta(&store, &owner, &mut previous, &mut encoded, &mut records);
+        if seed % 2 == 0 {
+            let snapshot = store.load(&owner, &run_id).await.unwrap().snapshot;
+            store
+                .commit(&owner, &run_id, finished(&snapshot, lease, 102))
+                .await
+                .unwrap();
+            save_delta(&store, &owner, &mut previous, &mut encoded, &mut records);
+            store
+                .submit_control_command(
+                    &owner,
+                    &run_id,
+                    ControlCommand {
+                        command_id: id("terminal-expire"),
+                        principal_ref: id("reviewer"),
+                        action: ControlAction::Expire,
+                    },
+                )
+                .await
+                .unwrap();
+        } else {
+            store
+                .release_lease(&owner, &run_id, &lease, 102)
+                .await
+                .unwrap();
+        }
+        save_delta(&store, &owner, &mut previous, &mut encoded, &mut records);
+    }
+
+    for (json, digest, expected, record_count) in encoded {
+        deltas.push((json, digest));
+        let staged = deltas
+            .iter()
+            .map(|(json, digest)| CheckpointDelta::from_json(json, &owner, digest).unwrap())
+            .collect();
+        let restored = CheckpointRecordIndex::from_json(index.as_json(), &owner, index.digest())
+            .unwrap()
+            .restore_with_deltas(records[..record_count].to_vec(), staged)
+            .unwrap();
+        assert_eq!(restored.digest(), expected);
+    }
+    let (folded, folded_records) = previous.clone().split_records().unwrap();
+    assert_eq!(
+        folded.restore(folded_records).unwrap().digest(),
+        previous.digest()
+    );
+}
+
+fn save_delta(
+    store: &MemoryStateStore,
+    owner: &Scope,
+    previous: &mut StateStoreCheckpoint,
+    output: &mut Vec<(String, JsonDigest, JsonDigest, usize)>,
+    records: &mut Vec<ProtectedRecord>,
+) {
+    let next = store.export_checkpoint(owner).unwrap();
+    let (delta, added) = next.delta_since(previous).unwrap();
+    records.extend(added);
+    output.push((
+        delta.as_json().to_owned(),
+        delta.digest().clone(),
+        next.digest(),
+        records.len(),
+    ));
+    *previous = next;
+}
+
+#[tokio::test]
+async fn checkpoint_delta_rejects_missing_records_and_wrong_replay_position() {
+    let owner = scope();
+    let store = MemoryStateStore::new();
+    store
+        .admit(
+            &owner,
+            admission("run", "request", "session", "start", "1").await,
+        )
+        .await
+        .unwrap();
+    let lease = store
+        .acquire_lease(&owner, &id("run"), &id("worker"), 100, 50)
+        .await
+        .unwrap();
+    let before = store.export_checkpoint(&owner).unwrap();
+    let snapshot = store.load(&owner, &id("run")).await.unwrap().snapshot;
+    let mut update = prepared(&snapshot, lease, 101);
+    update.records.push(ProtectedRecord::new(
+        id("record-added"),
+        1,
+        json!("private"),
+    ));
+    store.commit(&owner, &id("run"), update).await.unwrap();
+    let after = store.export_checkpoint(&owner).unwrap();
+
+    let (delta, added) = after.delta_since(&before).unwrap();
+    let (index, base_records) = before.split_records().unwrap();
+    let decode_index =
+        || CheckpointRecordIndex::from_json(index.as_json(), &owner, index.digest()).unwrap();
+    let decode_delta =
+        || CheckpointDelta::from_json(delta.as_json(), &owner, delta.digest()).unwrap();
+    assert_eq!(
+        decode_index()
+            .restore_with_deltas(base_records.clone(), vec![decode_delta()])
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSnapshot,
+    );
+    let mut malformed: Value = serde_json::from_str(delta.as_json()).unwrap();
+    malformed["runs"][0]["events"]["start"] = json!(100);
+    assert!(CheckpointDelta::from_json(&malformed.to_string(), &owner, delta.digest()).is_err());
+    let malformed = CheckpointDelta::from_json(
+        &malformed.to_string(),
+        &owner,
+        &canonical_digest(&malformed),
+    )
+    .unwrap();
+    let all_records = base_records.into_iter().chain(added).collect();
+    assert_eq!(
+        decode_index()
+            .restore_with_deltas(all_records, vec![malformed])
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidSnapshot,
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_delta_upgrades_a_legacy_base_and_preserves_its_finished_run() {
+    let owner = scope();
+    let store = MemoryStateStore::new();
+    store
+        .admit(
+            &owner,
+            admission("legacy", "request", "session", "start", "1").await,
+        )
+        .await
+        .unwrap();
+    let lease = store
+        .acquire_lease(&owner, &id("legacy"), &id("worker"), 100, 50)
+        .await
+        .unwrap();
+    let snapshot = store.load(&owner, &id("legacy")).await.unwrap().snapshot;
+    store
+        .commit(&owner, &id("legacy"), finished(&snapshot, lease, 101))
+        .await
+        .unwrap();
+
+    let mut legacy = serde_json::to_value(store.export_checkpoint(&owner).unwrap()).unwrap();
+    legacy["schema_version"] = json!("wickle.state-store.v1");
+    legacy.as_object_mut().unwrap().remove("executions");
+    let previous =
+        StateStoreCheckpoint::from_json(&legacy.to_string(), &owner, &canonical_digest(&legacy))
+            .unwrap();
+    let store = MemoryStateStore::from_checkpoint(previous.clone());
+    let mut input = admission("new", "new-request", "session", "continue", "1").await;
+    input.messages[0].sequence = 2.try_into().unwrap();
+    store.admit(&owner, input).await.unwrap();
+    let expected = store.export_checkpoint(&owner).unwrap();
+    let (change, added) = expected.delta_since(&previous).unwrap();
+    let (index, base_records) = previous.split_records().unwrap();
+    let checkpoint = index
+        .restore_with_deltas(
+            base_records.into_iter().chain(added).collect(),
+            vec![change],
+        )
+        .unwrap();
+    assert_eq!(checkpoint.digest(), expected.digest());
+    let store = MemoryStateStore::from_checkpoint(checkpoint);
+    assert_eq!(
+        store
+            .load(&owner, &id("legacy"))
+            .await
+            .unwrap()
+            .snapshot
+            .status,
+        RunStatus::Succeeded
+    );
+    assert_eq!(
+        store
+            .load(&owner, &id("new"))
+            .await
+            .unwrap()
+            .snapshot
+            .status,
+        RunStatus::Running
+    );
+}
+
+#[tokio::test]
+#[ignore = "Run explicitly to measure checkpoint change creation"]
+async fn checkpoint_delta_creation_cost_at_different_record_counts() {
+    use std::{hint::black_box, time::Instant};
+
+    let mut timings = Vec::new();
+    for count in [10_000, 100_000] {
+        let owner = scope();
+        let store = MemoryStateStore::new();
+        let mut input = admission("run", "request", "session", "start", "1").await;
+        let body = "payload".repeat(1000);
+        input.records.extend(
+            (0..count).map(|index| {
+                ProtectedRecord::new(id(&format!("history-{index:06}")), 1, json!(body))
+            }),
+        );
+        store.admit(&owner, input).await.unwrap();
+        let lease = store
+            .acquire_lease(&owner, &id("run"), &id("worker"), 100, 50)
+            .await
+            .unwrap();
+        let before = store.export_checkpoint(&owner).unwrap();
+        let snapshot = store.load(&owner, &id("run")).await.unwrap().snapshot;
+        let mut update = prepared(&snapshot, lease, 101);
+        update.records.push(ProtectedRecord::new(
+            id("history-added"),
+            1,
+            json!("new record"),
+        ));
+        store.commit(&owner, &id("run"), update).await.unwrap();
+        let after = store.export_checkpoint(&owner).unwrap();
+
+        let mut samples = Vec::new();
+        for _ in 0..9 {
+            let start = Instant::now();
+            for _ in 0..256 {
+                black_box(after.delta_since(&before).unwrap());
+            }
+            samples.push(start.elapsed().as_nanos() / 256);
+        }
+        samples.sort_unstable();
+        println!(
+            "records={count} median_ns={} added_records={}",
+            samples[4],
+            after.delta_since(&before).unwrap().1.len()
+        );
+        timings.push(samples[4]);
+    }
+    assert!(
+        timings[1] <= 2 * timings[0],
+        "delta creation took {timings:?} ns"
+    );
+}
